@@ -43,6 +43,7 @@ import (
 	"github.com/apache/answer/internal/service/auth"
 	"github.com/apache/answer/internal/service/export"
 	"github.com/apache/answer/internal/service/file_record"
+	personalaccesstoken "github.com/apache/answer/internal/service/personal_access_token"
 	"github.com/apache/answer/internal/service/role"
 	"github.com/apache/answer/internal/service/siteinfo_common"
 	usercommon "github.com/apache/answer/internal/service/user_common"
@@ -70,6 +71,7 @@ type UserService struct {
 	questionService               *questioncommon.QuestionCommon
 	eventQueueService             eventqueue.Service
 	fileRecordService             *file_record.FileRecordService
+	personalAccessTokenService    *personalaccesstoken.Service
 }
 
 func NewUserService(userRepo usercommon.UserRepo,
@@ -86,6 +88,7 @@ func NewUserService(userRepo usercommon.UserRepo,
 	questionService *questioncommon.QuestionCommon,
 	eventQueueService eventqueue.Service,
 	fileRecordService *file_record.FileRecordService,
+	personalAccessTokenService *personalaccesstoken.Service,
 ) *UserService {
 	return &UserService{
 		userCommonService:             userCommonService,
@@ -102,6 +105,7 @@ func NewUserService(userRepo usercommon.UserRepo,
 		questionService:               questionService,
 		eventQueueService:             eventQueueService,
 		fileRecordService:             fileRecordService,
+		personalAccessTokenService:    personalAccessTokenService,
 	}
 }
 
@@ -227,8 +231,9 @@ func (us *UserService) RetrievePassWord(ctx context.Context, req *schema.UserRet
 
 	// send email
 	data := &schema.EmailCodeContent{
-		Email:  req.Email,
-		UserID: userInfo.ID,
+		SourceType: schema.PasswordResetSourceType,
+		Email:      req.Email,
+		UserID:     userInfo.ID,
 	}
 	code := token.GenerateToken()
 	verifyEmailURL := fmt.Sprintf("%s/users/password-reset?code=%s", us.getSiteUrl(ctx), code)
@@ -247,6 +252,9 @@ func (us *UserService) UpdatePasswordWhenForgot(ctx context.Context, req *schema
 	if err != nil {
 		return errors.BadRequest(reason.EmailVerifyURLExpired)
 	}
+	if !data.IsSourceType(schema.PasswordResetSourceType) {
+		return errors.BadRequest(reason.EmailVerifyURLExpired)
+	}
 
 	userInfo, exist, err := us.userRepo.GetByEmail(ctx, data.Email)
 	if err != nil {
@@ -263,9 +271,23 @@ func (us *UserService) UpdatePasswordWhenForgot(ctx context.Context, req *schema
 	if err != nil {
 		return err
 	}
-	// When the user changes the password, all the current user's tokens are invalid.
+	// Account recovery invalidates both login sessions and delegated credentials.
 	us.authService.RemoveUserAllTokens(ctx, userInfo.ID)
+	if err := us.personalAccessTokenService.RevokeAll(ctx, userInfo.ID); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (us *UserService) VerifyPassword(ctx context.Context, userID, password string) (bool, error) {
+	userInfo, has, err := us.userRepo.GetByUserID(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	if !has {
+		return false, errors.BadRequest(reason.UserNotFound)
+	}
+	return us.verifyPassword(ctx, password, userInfo.Pass), nil
 }
 
 func (us *UserService) UserModifyPassWordVerification(ctx context.Context, req *schema.UserModifyPasswordReq) (bool, error) {
@@ -308,6 +330,11 @@ func (us *UserService) UserModifyPassword(ctx context.Context, req *schema.UserM
 	}
 
 	us.authService.RemoveTokensExceptCurrentUser(ctx, userInfo.ID, req.AccessToken)
+	if req.RevokePersonalAccessTokens {
+		if err := us.personalAccessTokenService.RevokeAll(ctx, userInfo.ID); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -598,8 +625,9 @@ func applyRegistrationVerification(
 
 func (us *UserService) sendRegistrationActivationEmail(ctx context.Context, userInfo *entity.User) error {
 	data := &schema.EmailCodeContent{
-		Email:  userInfo.EMail,
-		UserID: userInfo.ID,
+		SourceType: schema.AccountActivationSourceType,
+		Email:      userInfo.EMail,
+		UserID:     userInfo.ID,
 	}
 	code := token.GenerateToken()
 	verifyEmailURL := fmt.Sprintf("%s/users/account-activation?code=%s", us.getSiteUrl(ctx), code)
@@ -621,8 +649,9 @@ func (us *UserService) UserVerifyEmailSend(ctx context.Context, userID string) e
 	}
 
 	data := &schema.EmailCodeContent{
-		Email:  userInfo.EMail,
-		UserID: userInfo.ID,
+		SourceType: schema.AccountActivationSourceType,
+		Email:      userInfo.EMail,
+		UserID:     userInfo.ID,
 	}
 	code := token.GenerateToken()
 	verifyEmailURL := fmt.Sprintf("%s/users/account-activation?code=%s", us.getSiteUrl(ctx), code)
@@ -638,6 +667,9 @@ func (us *UserService) UserVerifyEmail(ctx context.Context, req *schema.UserVeri
 	data := &schema.EmailCodeContent{}
 	err = data.FromJSONString(req.Content)
 	if err != nil {
+		return nil, errors.BadRequest(reason.EmailVerifyURLExpired)
+	}
+	if !data.IsSourceType(schema.AccountActivationSourceType, schema.BindingSourceType) {
 		return nil, errors.BadRequest(reason.EmailVerifyURLExpired)
 	}
 
@@ -736,8 +768,9 @@ func (us *UserService) UserChangeEmailSendCode(ctx context.Context, req *schema.
 	}
 
 	data := &schema.EmailCodeContent{
-		Email:  req.Email,
-		UserID: req.UserID,
+		SourceType: schema.ConfirmNewEmailSourceType,
+		Email:      req.Email,
+		UserID:     req.UserID,
 	}
 	code := token.GenerateToken()
 	var title, body string
@@ -761,6 +794,9 @@ func (us *UserService) UserChangeEmailVerify(ctx context.Context, content string
 	data := &schema.EmailCodeContent{}
 	err = data.FromJSONString(content)
 	if err != nil {
+		return nil, errors.BadRequest(reason.EmailVerifyURLExpired)
+	}
+	if !data.IsSourceType(schema.ConfirmNewEmailSourceType) {
 		return nil, errors.BadRequest(reason.EmailVerifyURLExpired)
 	}
 
@@ -896,7 +932,7 @@ func (us *UserService) UserUnsubscribeNotification(
 	ctx context.Context, req *schema.UserUnsubscribeNotificationReq) (err error) {
 	data := &schema.EmailCodeContent{}
 	err = data.FromJSONString(req.Content)
-	if err != nil || len(data.UserID) == 0 {
+	if err != nil || len(data.UserID) == 0 || !data.IsSourceType(schema.UnsubscribeSourceType) {
 		return errors.BadRequest(reason.EmailVerifyURLExpired)
 	}
 

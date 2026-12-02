@@ -24,6 +24,7 @@ import (
 
 	"github.com/apache/answer/internal/base/handler"
 	"github.com/apache/answer/internal/base/middleware"
+	"github.com/apache/answer/internal/base/operation"
 	"github.com/apache/answer/internal/base/pager"
 	"github.com/apache/answer/internal/base/reason"
 	"github.com/apache/answer/internal/base/translator"
@@ -144,18 +145,27 @@ func (qc *QuestionController) OperationQuestion(ctx *gin.Context) {
 		handler.HandleResponse(ctx, err, nil)
 		return
 	}
-	req.CanPin = canList[0]
-	req.CanList = canList[1]
-	if (req.Operation == schema.QuestionOperationPin || req.Operation == schema.QuestionOperationUnPin) && !req.CanPin {
-		handler.HandleResponse(ctx, errors.Forbidden(reason.RankFailToMeetTheCondition), nil)
-		return
-	}
-	if (req.Operation == schema.QuestionOperationHide || req.Operation == schema.QuestionOperationShow) && !req.CanList {
+	if !canOperateQuestion(req.Operation, canList) {
 		handler.HandleResponse(ctx, errors.Forbidden(reason.RankFailToMeetTheCondition), nil)
 		return
 	}
 	err = qc.questionService.OperationQuestion(ctx, req)
 	handler.HandleResponse(ctx, err, nil)
+}
+
+func canOperateQuestion(operation string, canList []bool) bool {
+	switch operation {
+	case schema.QuestionOperationPin:
+		return canList[0]
+	case schema.QuestionOperationUnPin:
+		return canList[1]
+	case schema.QuestionOperationHide:
+		return canList[2]
+	case schema.QuestionOperationShow:
+		return canList[3]
+	default:
+		return true
+	}
 }
 
 // CloseQuestion Close question
@@ -233,6 +243,24 @@ func (qc *QuestionController) GetQuestion(ctx *gin.Context) {
 	id := ctx.Query("id")
 	id = uid.DeShortID(id)
 	userID := middleware.GetLoginUserIDFromContext(ctx)
+	req, err := qc.questionPermission(ctx, userID, id)
+	if err != nil {
+		handler.HandleResponse(ctx, err, nil)
+		return
+	}
+
+	info, err := qc.questionService.GetQuestionAndAddPV(ctx, id, userID, req)
+	if err != nil {
+		handler.HandleResponse(ctx, err, nil)
+		return
+	}
+	if handler.GetEnableShortID(ctx) {
+		info.ID = uid.EnShortID(info.ID)
+	}
+	handler.HandleResponse(ctx, nil, info)
+}
+
+func (qc *QuestionController) questionPermission(ctx *gin.Context, userID, questionID string) (schema.QuestionPermission, error) {
 	req := schema.QuestionPermission{}
 	req.IsAdminModerator = middleware.GetUserIsAdminModerator(ctx)
 	canList, err := qc.rankService.CheckOperationPermissions(ctx, userID, []string{
@@ -248,10 +276,9 @@ func (qc *QuestionController) GetQuestion(ctx *gin.Context) {
 		permission.QuestionUnDelete,
 	})
 	if err != nil {
-		handler.HandleResponse(ctx, err, nil)
-		return
+		return req, err
 	}
-	objectOwner := qc.rankService.CheckOperationObjectOwner(ctx, userID, id)
+	objectOwner := qc.rankService.CheckOperationObjectOwner(ctx, userID, questionID)
 
 	req.CanEdit = canList[0] || objectOwner
 	req.CanDelete = canList[1]
@@ -263,16 +290,7 @@ func (qc *QuestionController) GetQuestion(ctx *gin.Context) {
 	req.CanShow = canList[7]
 	req.CanInviteOtherToAnswer = canList[8]
 	req.CanRecover = canList[9]
-
-	info, err := qc.questionService.GetQuestionAndAddPV(ctx, id, userID, req)
-	if err != nil {
-		handler.HandleResponse(ctx, err, nil)
-		return
-	}
-	if handler.GetEnableShortID(ctx) {
-		info.ID = uid.EnShortID(info.ID)
-	}
-	handler.HandleResponse(ctx, nil, info)
+	return req, nil
 }
 
 // GetQuestionInviteUserInfo get question invite user info
@@ -286,7 +304,13 @@ func (qc *QuestionController) GetQuestion(ctx *gin.Context) {
 // @Router /answer/api/v1/question/invite [get]
 func (qc *QuestionController) GetQuestionInviteUserInfo(ctx *gin.Context) {
 	questionID := uid.DeShortID(ctx.Query("id"))
-	resp, err := qc.questionService.InviteUserInfo(ctx, questionID)
+	userID := middleware.GetLoginUserIDFromContext(ctx)
+	per, err := qc.questionPermission(ctx, userID, questionID)
+	if err != nil {
+		handler.HandleResponse(ctx, err, nil)
+		return
+	}
+	resp, err := qc.questionService.InviteUserInfo(ctx, questionID, userID, per)
 	handler.HandleResponse(ctx, err, resp)
 }
 
@@ -387,16 +411,20 @@ func (qc *QuestionController) AddQuestion(ctx *gin.Context) {
 	if ctx.IsAborted() {
 		return
 	}
-	reject, rejectKey := qc.rateLimitMiddleware.DuplicateRequestRejection(ctx, req)
-	if reject {
-		return
-	}
-	defer func() {
-		// If status is not 200 means that the bad request has been returned, so the record should be cleared
-		if ctx.Writer.Status() != http.StatusOK {
-			qc.rateLimitMiddleware.DuplicateRequestClear(ctx, rejectKey)
+	preview := operation.IsPreview(ctx.Request.Context())
+	requiresCaptcha := false
+	if !preview {
+		reject, rejectKey := qc.rateLimitMiddleware.DuplicateRequestRejection(ctx, req)
+		if reject {
+			return
 		}
-	}()
+		defer func() {
+			// If status is not 200 means that the bad request has been returned, so the record should be cleared
+			if ctx.Writer.Status() != http.StatusOK {
+				qc.rateLimitMiddleware.DuplicateRequestClear(ctx, rejectKey)
+			}
+		}()
+	}
 
 	req.UserID = middleware.GetLoginUserIDFromContext(ctx)
 	canList, requireRanks, err := qc.rankService.CheckOperationPermissionsForRanks(ctx, req.UserID, []string{
@@ -416,14 +444,18 @@ func (qc *QuestionController) AddQuestion(ctx *gin.Context) {
 	linkUrlLimitUser := canList[7]
 	isAdmin := middleware.GetUserIsAdminModerator(ctx)
 	if !isAdmin || !linkUrlLimitUser {
-		captchaPass := qc.actionService.ActionRecordVerifyCaptcha(ctx, entity.CaptchaActionQuestion, req.UserID, req.CaptchaID, req.CaptchaCode)
-		if !captchaPass {
-			errFields := append([]*validator.FormErrorField{}, &validator.FormErrorField{
-				ErrorField: "captcha_code",
-				ErrorMsg:   translator.Tr(handler.GetLangByCtx(ctx), reason.CaptchaVerificationFailed),
-			})
-			handler.HandleResponse(ctx, errors.BadRequest(reason.CaptchaVerificationFailed), errFields)
-			return
+		if preview {
+			requiresCaptcha = qc.actionService.PreviewRequiresCaptcha(ctx, entity.CaptchaActionQuestion, req.UserID)
+		} else {
+			captchaPass := qc.actionService.ActionRecordVerifyCaptcha(ctx, entity.CaptchaActionQuestion, req.UserID, req.CaptchaID, req.CaptchaCode)
+			if !captchaPass {
+				errFields := append([]*validator.FormErrorField{}, &validator.FormErrorField{
+					ErrorField: "captcha_code",
+					ErrorMsg:   translator.Tr(handler.GetLangByCtx(ctx), reason.CaptchaVerificationFailed),
+				})
+				handler.HandleResponse(ctx, errors.BadRequest(reason.CaptchaVerificationFailed), errFields)
+				return
+			}
 		}
 	}
 
@@ -465,10 +497,21 @@ func (qc *QuestionController) AddQuestion(ctx *gin.Context) {
 		return
 	}
 
+	if err != nil {
+		handler.HandleResponse(ctx, err, nil)
+		return
+	}
 	req.UserAgent = ctx.GetHeader("User-Agent")
 	req.IP = ctx.ClientIP()
+	if preview {
+		handler.HandleResponse(ctx, nil, schema.ContentPreview{
+			DryRun: true, Valid: !requiresCaptcha, RequiresCaptcha: requiresCaptcha,
+			WouldCreateTags: hasNewTag, Moderation: qc.questionService.PreviewModeration(ctx, req),
+		})
+		return
+	}
 
-	resp, err := qc.questionService.AddQuestion(ctx, req)
+	resp, err := qc.questionService.AddQuestion(handler.ServiceContext(ctx), req)
 	if err != nil {
 		errlist, ok := resp.([]*validator.FormErrorField)
 		if ok {
@@ -688,7 +731,7 @@ func (qc *QuestionController) UpdateQuestion(ctx *gin.Context) {
 		return
 	}
 
-	resp, err := qc.questionService.UpdateQuestion(ctx, req)
+	resp, err := qc.questionService.UpdateQuestion(handler.ServiceContext(ctx), req)
 	if err != nil {
 		handler.HandleResponse(ctx, err, resp)
 		return
@@ -809,7 +852,17 @@ func (qc *QuestionController) UpdateQuestionInviteUser(ctx *gin.Context) {
 // @Router /answer/api/v1/question/similar [get]
 func (qc *QuestionController) GetSimilarQuestions(ctx *gin.Context) {
 	title := ctx.Query("title")
-	resp, err := qc.questionService.GetQuestionsByTitle(ctx, title)
+	userID := middleware.GetLoginUserIDFromContext(ctx)
+	canReopen, err := qc.rankService.CheckOperationPermission(ctx, userID, permission.QuestionReopen, "")
+	if err != nil {
+		handler.HandleResponse(ctx, err, nil)
+		return
+	}
+	per := schema.QuestionPermission{
+		IsAdminModerator: middleware.GetUserIsAdminModerator(ctx),
+		CanReopen:        canReopen,
+	}
+	resp, err := qc.questionService.GetQuestionsByTitle(ctx, title, userID, per)
 	handler.HandleResponse(ctx, err, resp)
 }
 
@@ -989,6 +1042,7 @@ func (qc *QuestionController) GetQuestionLink(ctx *gin.Context) {
 		return
 	}
 	req.LoginUserID = middleware.GetLoginUserIDFromContext(ctx)
+	req.IsAdminModerator = middleware.GetUserIsAdminModerator(ctx)
 	req.QuestionID = uid.DeShortID(req.QuestionID)
 	questions, total, err := qc.questionService.GetQuestionLink(ctx, req)
 	if err != nil {

@@ -20,13 +20,31 @@
 package router
 
 import (
+	"net/http"
+	"strings"
+
+	"github.com/apache/answer/internal/base/constant"
+	"github.com/apache/answer/internal/base/middleware"
+	"github.com/apache/answer/internal/controller"
 	"github.com/apache/answer/internal/schema/mcp_tools"
 	"github.com/gin-gonic/gin"
 	"github.com/mark3labs/mcp-go/server"
 )
 
-func (a *AnswerAPIRouter) RegisterMCPRouter(r *gin.RouterGroup) {
-	s := server.NewMCPServer("Answer Enterprise MCP Server", "1.0.0")
+// newMCPSSEServer builds the SSE server from the shared MCP endpoint constants
+// so the configured endpoints cannot drift from the paths mounted below.
+func newMCPSSEServer(s *server.MCPServer) *server.SSEServer {
+	return server.NewSSEServer(s,
+		server.WithSSEEndpoint(constant.MCPSSEPath),
+		server.WithMessageEndpoint(constant.MCPMessagePath),
+	)
+}
+
+func (a *AnswerAPIRouter) RegisterMCPRouter(r *gin.RouterGroup, auth *middleware.AuthUserMiddleware, actions http.Handler) {
+	gateway := controller.NewMCPGateway(a.mcpController, auth, actions, strings.TrimSuffix(r.BasePath(), "/answer/api/v1"))
+	s := server.NewMCPServer(constant.MCPServerName, constant.MCPServerVersion,
+		server.WithToolCapabilities(true), server.WithHooks(gateway.Hooks()),
+		server.WithToolFilter(gateway.FilterTools), server.WithToolHandlerMiddleware(gateway.GuardTools))
 
 	s.AddTool(mcp_tools.NewQuestionsTool(), a.mcpController.MCPQuestionsHandler())
 	s.AddTool(mcp_tools.NewAnswersTool(), a.mcpController.MCPAnswersHandler())
@@ -35,10 +53,14 @@ func (a *AnswerAPIRouter) RegisterMCPRouter(r *gin.RouterGroup) {
 	s.AddTool(mcp_tools.NewTagDetailTool(), a.mcpController.MCPTagDetailsHandler())
 	s.AddTool(mcp_tools.NewUserTool(), a.mcpController.MCPUserDetailsHandler())
 
-	sseServer := server.NewSSEServer(s,
-		server.WithSSEEndpoint("/answer/api/v1/mcp/see"),
-		server.WithMessageEndpoint("/answer/api/v1/mcp/message"),
-	)
+	if a.mcpController.SemanticSearchAvailable() {
+		s.AddTool(mcp_tools.NewSemanticSearchTool(), a.mcpController.MCPSemanticSearchHandler())
+	}
+	for _, tool := range mcp_tools.ParticipationTools() {
+		s.AddTool(tool, gateway.ParticipationHandler())
+	}
+
+	sseServer := newMCPSSEServer(s)
 	r.GET("/mcp/sse", gin.WrapH(sseServer.SSEHandler()))
-	r.POST("/mcp/message", gin.WrapH(sseServer.MessageHandler()))
+	r.POST("/mcp/message", gin.WrapH(gateway.MessageHandler(sseServer.MessageHandler())))
 }

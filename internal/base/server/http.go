@@ -78,7 +78,7 @@ func NewHTTPServer(debug bool,
 	rootGroup := r.Group("")
 	swaggerRouter.Register(rootGroup)
 	static := r.Group(uiConf.APIBaseURL)
-	static.Use(avatarMiddleware.AvatarThumb(), authUserMiddleware.VisitAuth())
+	static.Use(authUserMiddleware.VisitAuth(), avatarMiddleware.AvatarThumb())
 	staticRouter.RegisterStaticRouter(static)
 
 	// The route must be available without logging in
@@ -120,7 +120,7 @@ func NewHTTPServer(debug bool,
 
 	// mcp
 	mcpAPIGroup := r.Group(uiConf.APIBaseURL + "/answer/api/v1")
-	mcpAPIGroup.Use(authUserMiddleware.AuthMcpEnable(), authUserMiddleware.AuthAPIKey())
-	answerRouter.RegisterMCPRouter(mcpAPIGroup)
+	mcpAPIGroup.Use(authUserMiddleware.AuthMCP())
+	answerRouter.RegisterMCPRouter(mcpAPIGroup, authUserMiddleware, r)
 	return r
 }

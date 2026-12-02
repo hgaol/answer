@@ -17,14 +17,18 @@
  * under the License.
  */
 
-import React from 'react';
+package handler
 
-import { render, screen } from '@testing-library/react';
+import (
+	"context"
 
-import App from './App';
+	"github.com/apache/answer/internal/base/constant"
+	"github.com/gin-gonic/gin"
+)
 
-test('renders learn react link', () => {
-  render(<App />);
-  const linkElement = screen.getByText(/learn react/i);
-  expect(linkElement).toBeInTheDocument();
-});
+// ServiceContext snapshots presentation settings onto the standard request
+// context. Services and database queries must not retain Gin's pooled context.
+func ServiceContext(ctx *gin.Context) context.Context {
+	result := context.WithValue(ctx.Request.Context(), constant.AcceptLanguageContextKey, GetLangByCtx(ctx))
+	return context.WithValue(result, constant.ShortIDContextKey, GetEnableShortID(ctx))
+}
